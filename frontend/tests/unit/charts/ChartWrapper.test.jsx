@@ -1,11 +1,12 @@
 import { describe, it, expect, vi } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { render, screen, fireEvent } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import ChartWrapper from '../../../src/charts/ChartWrapper'
 import { getMaxAxisAndStepValues } from '../../../src/charts/alignAxis'
 import { DateTime } from 'luxon'
 import { Chart as ChartJS } from 'chart.js'
 import PropTypes from 'prop-types'
+
 
 const data = {
   datasets: [
@@ -522,6 +523,51 @@ describe('loading charts', () => {
     const zoomOutBtnElement = await screen.findByLabelText(/Zoom Out/i)
     expect(zoomOutBtnElement).toBeInTheDocument()
   })
+  it('should render a color picker for each dataset', async () => {
+    render(
+      <MockChartWrapper
+        id="vwc"
+        data={data}
+        streamChartOptions={streamChartOptions}
+        chartOptions={chartOptions}
+        stream={false}
+      />,
+    )
+
+    expect(
+      await screen.findByLabelText('Change color for test_label_1'),
+    ).toBeInTheDocument()
+
+    expect(
+      screen.getByLabelText('Change color for test_label_2'),
+    ).toBeInTheDocument()
+  })
+
+  it('should update the selected dataset color', async () => {
+    render(
+      <MockChartWrapper
+        id="vwc"
+        data={data}
+        streamChartOptions={streamChartOptions}
+        chartOptions={chartOptions}
+        stream={false}
+      />,
+    )
+
+    const chartElement = await screen.findByTestId(/chart-container/i)
+    const colorPicker = await screen.findByLabelText(
+      'Change color for test_label_1',
+    )
+
+    fireEvent.change(colorPicker, {
+      target: { value: '#ff0000' },
+    })
+
+    expect(ChartJS.getChart(chartElement).data.datasets[0].borderColor).toBe(
+      '#ff0000',
+    )
+  })
+
 
   it('should not render a downsample button', async () => {
     render(

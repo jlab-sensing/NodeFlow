@@ -1,5 +1,6 @@
 import { DateTime } from 'luxon'
 import { CHART_CONFIGS } from '../pages/charts/components/chartConfigs'
+import { hasPlottablePoint, insertDataGaps } from '../charts/dataGaps'
 import { toPercentIfFraction } from '../charts/VwcChart/vwcValue'
 
 const COLORS = [
@@ -165,28 +166,30 @@ function pointsFrom(result, field, transform = (value) => value) {
     throw new Error('mismatched timestamp/' + field + ' arrays')
   }
 
-  return timestamps.map((timestamp, index) => {
-    const parsed =
-      typeof timestamp === 'string' ? DateTime.fromHTTP(timestamp) : null
+  return insertDataGaps(
+    timestamps.map((timestamp, index) => {
+      const parsed =
+        typeof timestamp === 'string' ? DateTime.fromHTTP(timestamp) : null
 
-    if (!parsed?.isValid) {
-      throw new Error('invalid HTTP timestamp at index' + index)
-    }
+      if (!parsed?.isValid) {
+        throw new Error('invalid HTTP timestamp at index' + index)
+      }
 
-    const value = values[index]
+      const value = values[index]
 
-    const numeric =
-      typeof value === 'number' ||
-      (typeof value === 'string' && value.trim() !== '')
+      const numeric =
+        typeof value === 'number' ||
+        (typeof value === 'string' && value.trim() !== '')
 
-    if (value !== null && (!numeric || !Number.isFinite(Number(value)))) {
-      throw new Error('invalid numeric value at index ' + index)
-    }
-    return {
-      x: parsed.toMillis(),
-      y: transform(value === null ? null : Number(value)),
-    }
-  })
+      if (value !== null && (!numeric || !Number.isFinite(Number(value)))) {
+        throw new Error('invalid numeric value at index ' + index)
+      }
+      return {
+        x: parsed.toMillis(),
+        y: transform(value === null ? null : Number(value)),
+      }
+    }),
+  )
 }
 
 function makeDataset(id, label, points, color, axis, extra = {}) {
@@ -460,9 +463,7 @@ export function buildSharedCellPanels({
         labels,
         datasets,
       },
-      hasData: datasets.some((dataset) =>
-        dataset.data.some((point) => point.y !== null),
-      ),
+      hasData: datasets.some((dataset) => hasPlottablePoint(dataset.data)),
     }
   })
 

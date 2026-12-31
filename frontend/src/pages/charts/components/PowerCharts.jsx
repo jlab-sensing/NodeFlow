@@ -4,6 +4,7 @@ import PropTypes from 'prop-types'
 import { useEffect, useRef, useState } from 'react'
 import PwrChart from '../../../charts/PwrChart/PwrChart'
 import VChart from '../../../charts/VChart/VChart'
+import { insertDataGaps } from '../../../charts/dataGaps'
 import { getSensorPowerChartData } from '../../../services/chartData'
 import ChartPanelPlaceholder from './ChartPanelPlaceholder'
 
@@ -12,10 +13,12 @@ const VOLTAGE_COLORS = ['#26C6DA', '#FF7043', '#A2708A']
 const CURRENT_COLORS = ['#112E51', '#78909C', '#C1F7DC']
 
 function createDataset(timestamps, values = []) {
-  return timestamps.map((timestamp, index) => ({
-    x: timestamp,
-    y: values[index],
-  }))
+  return insertDataGaps(
+    timestamps.map((timestamp, index) => ({
+      x: timestamp,
+      y: values[index],
+    })),
+  )
 }
 
 function timestampMillis(timestamp) {

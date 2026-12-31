@@ -4,6 +4,7 @@ import PropTypes from 'prop-types'
 import { useEffect, useState, useRef } from 'react'
 import { getSensorChartData } from '../../../services/chartData'
 import UniversalChart from '../../../charts/UniversalChart'
+import { hasPlottablePoint, insertDataGaps } from '../../../charts/dataGaps'
 import {
   measurementMatches,
   normalizeUnifiedStreamValue,
@@ -131,12 +132,14 @@ function UnifiedChart({
   }
 
   function createDataset(x, y) {
-    return x.map((x, i) => {
-      return {
-        x: x,
-        y: y[i],
-      }
-    })
+    return insertDataGaps(
+      x.map((x, i) => {
+        return {
+          x: x,
+          y: y[i],
+        }
+      }),
+    )
   }
 
   function resolveSensorEntry(sensorChartDataById, sensorUuid) {
@@ -255,8 +258,8 @@ function UnifiedChart({
     setResample(newResample)
   }
 
-  const hasRenderableData = sensorChartData.datasets.some(
-    (ds) => Array.isArray(ds.data) && ds.data.length > 0,
+  const hasRenderableData = sensorChartData.datasets.some((ds) =>
+    hasPlottablePoint(ds.data),
   )
 
   // Notify parent component when data status changes

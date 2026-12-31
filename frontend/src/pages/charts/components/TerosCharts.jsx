@@ -4,6 +4,7 @@ import PropTypes from 'prop-types'
 import { useEffect, useRef, useState } from 'react'
 import TempChart from '../../../charts/TempChart/TempChart'
 import VwcChart from '../../../charts/VwcChart/VwcChart'
+import { insertDataGaps } from '../../../charts/dataGaps'
 import { toPercentIfFraction } from '../../../charts/VwcChart/vwcValue'
 import { getSensorChartData } from '../../../services/chartData'
 import { sensorDataCacheKey } from '../catalog/historicalDataLoader'
@@ -20,10 +21,12 @@ const EC_COLORS = ['#26C6DA', '#FF7043', '#A2708A']
 const VWC_COLORS = ['#26C6DA', '#FF7043', '#A2708A']
 
 function createDataset(timestamps, values) {
-  return timestamps.map((timestamp, index) => ({
-    x: timestamp,
-    y: values[index],
-  }))
+  return insertDataGaps(
+    timestamps.map((timestamp, index) => ({
+      x: timestamp,
+      y: values[index],
+    })),
+  )
 }
 
 function timestampMillis(timestamp) {

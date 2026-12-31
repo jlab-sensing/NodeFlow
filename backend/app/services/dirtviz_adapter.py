@@ -1,8 +1,12 @@
 import asyncio
+import copy
 import math
+import os
+import time
 from collections import Counter
 from datetime import datetime, timezone
 from email.utils import format_datetime, parsedate_to_datetime
+from typing import Any, Callable
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -12,12 +16,180 @@ from sqlmodel import Session, select
 
 from app.models.shared import CellMetadata
 from app.schemas.shared_cells import SharedCellTable
+from app.services.dirtviz_metrics import (
+    record_cache_hit,
+    record_cache_miss,
+    record_cell,
+)
 from app.services.ents_client import (
     ents_get,
     ents_post,
     ents_put,
     get_ents_source_instance,
 )
+
+DEFAULT_MAX_CONCURRENCY = 8
+DEFAULT_DIRECTORY_CACHE_TTL_SECONDS = 30.0
+DEFAULT_CATALOG_CACHE_TTL_SECONDS = 60.0
+
+_semaphores: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]] = {}
+
+
+def _get_max_concurrency() -> int:
+    raw = os.getenv("DIRTVIZ_MAX_CONCURRENCY", str(DEFAULT_MAX_CONCURRENCY))
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENCY
+    return value if value > 0 else DEFAULT_MAX_CONCURRENCY
+
+
+def _get_ttl_seconds(env_name: str, default: float) -> float:
+    raw = os.getenv(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(0.0, value)
+
+
+def get_concurrency_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    loop_id = id(loop)
+
+    for key, (entry_loop, _) in list(_semaphores.items()):
+        if entry_loop.is_closed():
+            _semaphores.pop(key, None)
+
+    existing = _semaphores.get(loop_id)
+    if existing is not None:
+        entry_loop, semaphore = existing
+        if entry_loop is loop and not entry_loop.is_closed():
+            return semaphore
+
+    semaphore = asyncio.Semaphore(_get_max_concurrency())
+    _semaphores[loop_id] = (loop, semaphore)
+    return semaphore
+
+
+def reset_concurrency_limiter() -> None:
+    _semaphores.clear()
+
+
+class _SingleflightTTLCache:
+    def __init__(self) -> None:
+        self._entries: dict[Any, tuple[float, Any]] = {}
+        self._inflight: dict[
+            tuple[int, Any], tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]
+        ] = {}
+        self._generations: dict[Any, int] = {}
+
+    def _prune_inflight(self) -> None:
+        for inflight_key, (entry_loop, task) in list(self._inflight.items()):
+            if entry_loop.is_closed() or task.done():
+                self._inflight.pop(inflight_key, None)
+
+    async def get_or_load(
+        self,
+        key: Any,
+        ttl: float,
+        loader: Callable[[], Any],
+        should_cache: Callable[[Any], bool] | None = None,
+    ) -> Any:
+        now = time.monotonic()
+        cached = self._entries.get(key)
+        if ttl > 0 and cached is not None:
+            expires_at, value = cached
+            if expires_at > now:
+                record_cache_hit()
+                return copy.deepcopy(value)
+            self._entries.pop(key, None)
+        elif ttl <= 0 and cached is not None:
+            self._entries.pop(key, None)
+
+        loop = asyncio.get_running_loop()
+        inflight_key = (id(loop), key)
+        self._prune_inflight()
+
+        existing = self._inflight.get(inflight_key)
+        if existing is not None:
+            existing_loop, existing_task = existing
+            if (
+                existing_loop is loop
+                and not existing_loop.is_closed()
+                and not existing_task.done()
+            ):
+                record_cache_hit()
+                return copy.deepcopy(await asyncio.shield(existing_task))
+
+        record_cache_miss()
+        start_gen = self._generations.get(key, 0)
+
+        async def _run() -> Any:
+            try:
+                value = await loader()
+                if (
+                    ttl > 0
+                    and self._generations.get(key, 0) == start_gen
+                    and (should_cache is None or should_cache(value))
+                ):
+                    self._entries[key] = (
+                        time.monotonic() + ttl,
+                        copy.deepcopy(value),
+                    )
+                return value
+            finally:
+                current = self._inflight.get(inflight_key)
+                if current is not None and current[1] is task:
+                    self._inflight.pop(inflight_key, None)
+
+        task = loop.create_task(_run())
+        self._inflight[inflight_key] = (loop, task)
+
+        def _consume_exception(finished: asyncio.Task[Any]) -> None:
+            if not finished.cancelled():
+                finished.exception()
+            current = self._inflight.get(inflight_key)
+            if current is not None and current[1] is finished:
+                self._inflight.pop(inflight_key, None)
+
+        task.add_done_callback(_consume_exception)
+        return copy.deepcopy(await asyncio.shield(task))
+
+    def invalidate(self, key: Any) -> None:
+        self._entries.pop(key, None)
+        self._generations[key] = self._generations.get(key, 0) + 1
+        for inflight_key in list(self._inflight):
+            if inflight_key[1] == key:
+                self._inflight.pop(inflight_key, None)
+
+    def clear(self) -> None:
+        for key in set(self._entries) | {k[1] for k in self._inflight}:
+            self._generations[key] = self._generations.get(key, 0) + 1
+        self._entries.clear()
+        self._inflight.clear()
+
+
+_directory_cache = _SingleflightTTLCache()
+_catalog_cache = _SingleflightTTLCache()
+
+
+def invalidate_directory_cache(source_instance: str | None = None) -> None:
+    if source_instance is None:
+        _directory_cache.clear()
+    else:
+        _directory_cache.invalidate(source_instance)
+
+
+def invalidate_cell_cache(source_instance: str, cell_id: int) -> None:
+    _catalog_cache.invalidate((source_instance, cell_id))
+
+
+def clear_caches() -> None:
+    _directory_cache.clear()
+    _catalog_cache.clear()
 
 
 def error_text(exc):
@@ -34,7 +206,8 @@ async def upstream(method, path, **kwargs):
     }[method]
 
     try:
-        return await function(path, **kwargs)
+        async with get_concurrency_semaphore():
+            return await function(path, **kwargs)
     except HTTPException as exc:
         if exc.status_code in (401, 403) or exc.status_code >= 500:
             raise HTTPException(502, f"Dirtviz request failed: {exc.detail}") from exc
@@ -89,8 +262,7 @@ def selected_cells(session: Session):
     ).all()
 
 
-async def directory():
-    get_ents_source_instance()
+async def _fetch_directory():
     rows = await upstream("GET", "/api/cell/")
 
     if not isinstance(rows, list):
@@ -116,6 +288,19 @@ async def directory():
         ids.add(row["id"])
 
     return rows
+
+
+async def directory():
+    source_instance = get_ents_source_instance()
+    ttl = _get_ttl_seconds(
+        "DIRTVIZ_DIRECTORY_CACHE_TTL_SECONDS",
+        DEFAULT_DIRECTORY_CACHE_TTL_SECONDS,
+    )
+    return await _directory_cache.get_or_load(
+        source_instance,
+        ttl,
+        _fetch_directory,
+    )
 
 
 async def remote_cell(cell_id):
@@ -166,7 +351,10 @@ def save_selection(session: Session, remote):
 
 async def select_cell(session: Session, cell_id):
     remote = await remote_cell(cell_id)
-    return public_cell(save_selection(session, remote))
+    row = save_selection(session, remote)
+    invalidate_directory_cache(row.source_instance)
+    invalidate_cell_cache(row.source_instance, row.cell_id)
+    return public_cell(row)
 
 
 async def available_cells(session: Session):
@@ -243,6 +431,10 @@ async def register_cell(session: Session, payload: CellMetadata):
             "cell_id": None,
             "message": ("Dirtviz did not return a cell Id.refresh available cells"),
         }
+
+    invalidate_directory_cache(instance)
+    invalidate_cell_cache(instance, created["id"])
+
     try:
         row = save_selection(
             session,
@@ -296,6 +488,9 @@ async def update_metadata(
             "error": error_text(exc),
             "message": ("Refresh metadata to verify whether dirtvizsaved the changes"),
         }
+    invalidate_directory_cache(row.source_instance)
+    invalidate_cell_cache(row.source_instance, row.cell_id)
+
     row.cached_name = payload.name
 
     try:
@@ -346,31 +541,25 @@ def validate_definitions(value, cell_id):
     return value
 
 
-async def catalog(row):
-    check_source(row)
-    base = public_cell(row)
+def _is_cacheable_catalog(value: dict[str, Any]) -> bool:
+    return not any(
+        issue.get("scope") in ("definitions", "catalog")
+        for issue in value.get("errors", [])
+    )
 
-    if not row.enabled:
-        return {
-            **base,
-            "status": "disabled",
-            "channels": [],
-            "entries": [],
-            "errors": [],
-            "metadata": None,
-        }
 
-    metadata = await remote_cell(row.cell_id)
+async def _fetch_upstream_catalog(cell_id: int) -> dict[str, Any]:
+    metadata = await remote_cell(cell_id)
 
     definitions, listing = await asyncio.gather(
         upstream(
             "GET",
-            f"/api/cell/{row.cell_id}/sensors",
+            f"/api/cell/{cell_id}/sensors",
         ),
         upstream(
             "GET",
             "/api/catalog/sensors",
-            params={"cell_id": row.cell_id},
+            params={"cell_id": cell_id},
         ),
         return_exceptions=True,
     )
@@ -382,7 +571,7 @@ async def catalog(row):
 
         definitions = validate_definitions(
             definitions,
-            row.cell_id,
+            cell_id,
         )
     except (HTTPException, ValueError, TypeError) as exc:
         errors.append(
@@ -452,7 +641,7 @@ async def catalog(row):
             "key": f"sensor:{definition['id']}",
             "source": "sensor",
             "sensor_id": definition["id"],
-            "cell_id": row.cell_id,
+            "cell_id": cell_id,
             "name": name or "",
             "measurement": measurement or "",
             "unit": definition.get("unit") or "",
@@ -496,7 +685,7 @@ async def catalog(row):
                     "key": f"{source}:{field}",
                     "source": source,
                     "field": field,
-                    "cell_id": row.cell_id,
+                    "cell_id": cell_id,
                     "name": name,
                     "measurement": name,
                     "unit": unit,
@@ -505,13 +694,43 @@ async def catalog(row):
                 }
             )
     return {
-        **base,
         "name": metadata["name"],
         "metadata": metadata,
         "status": "partial" if errors else "ready",
         "channels": channels,
         "entries": entries,
         "errors": errors,
+    }
+
+
+async def catalog(row):
+    check_source(row)
+    base = public_cell(row)
+
+    if not row.enabled:
+        return {
+            **base,
+            "status": "disabled",
+            "channels": [],
+            "entries": [],
+            "errors": [],
+            "metadata": None,
+        }
+
+    record_cell(row.cell_id)
+    ttl = _get_ttl_seconds(
+        "DIRTVIZ_CATALOG_CACHE_TTL_SECONDS",
+        DEFAULT_CATALOG_CACHE_TTL_SECONDS,
+    )
+    upstream_catalog = await _catalog_cache.get_or_load(
+        (row.source_instance, row.cell_id),
+        ttl,
+        lambda: _fetch_upstream_catalog(row.cell_id),
+        should_cache=_is_cacheable_catalog,
+    )
+    return {
+        **base,
+        **upstream_catalog,
     }
 
 
@@ -637,6 +856,16 @@ def history_params(
     }
 
 
+def empty_ready_result(fields: list[str]) -> dict[str, Any]:
+    return {
+        "status": "ready",
+        "data": {
+            "timestamp": [],
+            **{field: [] for field in fields},
+        },
+    }
+
+
 async def history(row, start, end, resample):
     check_source(row)
     params = history_params(start, end, resample)
@@ -648,16 +877,14 @@ async def history(row, start, end, resample):
         )
 
     source = await catalog(row)
-    gate = asyncio.Semaphore(6)
 
     async def fetch(path, fields, query, dtype="float"):
         try:
-            async with gate:
-                payload = await upstream(
-                    "GET",
-                    path,
-                    params=query,
-                )
+            payload = await upstream(
+                "GET",
+                path,
+                params=query,
+            )
             return {
                 "status": "ready",
                 "data": validate_payload(
@@ -673,6 +900,11 @@ async def history(row, start, end, resample):
                 "error": error_text(exc),
             }
 
+    async def fetch_or_empty(should_fetch, path, fields, query):
+        if not should_fetch:
+            return empty_ready_result(fields)
+        return await fetch(path, fields, query)
+
     async def generic(channel):
         if channel.get("error"):
             return {
@@ -680,6 +912,9 @@ async def history(row, start, end, resample):
                 "data": None,
                 "error": channel["error"],
             }
+
+        if channel.get("has_data") is False:
+            return empty_ready_result(["data"])
 
         query = {
             **params,
@@ -698,17 +933,21 @@ async def history(row, start, end, resample):
             channel["data_type"],
         )
 
+    has_power = any(channel.get("source") == "power" for channel in source["channels"])
+    has_teros = any(channel.get("source") == "teros" for channel in source["channels"])
     sensors = [
         channel for channel in source["channels"] if channel["source"] == "sensor"
     ]
 
     results = await asyncio.gather(
-        fetch(
+        fetch_or_empty(
+            has_power,
             f"/api/power/{row.cell_id}",
             ["v", "i", "p"],
             params,
         ),
-        fetch(
+        fetch_or_empty(
+            has_teros,
             f"/api/teros/{row.cell_id}",
             ["vwc", "temp", "ec", "raw_vwc"],
             params,
@@ -739,6 +978,7 @@ async def availability(rows):
 
     for row in enabled:
         check_source(row)
+        record_cell(row.cell_id)
 
     ids = sorted({row.cell_id for row in enabled})
 

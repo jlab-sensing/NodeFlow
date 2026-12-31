@@ -1,3 +1,4 @@
+import asyncio
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -187,7 +188,9 @@ async def deployment_catalog(
 ):
     group = require_group(session, group_uuid)
     cells = member_cells(session, group)
-    catalogs = [await dirtviz.safe_catalog(cell) for cell in cells]
+    catalogs = list(
+        await asyncio.gather(*(dirtviz.safe_catalog(cell) for cell in cells))
+    )
 
     return {
         "group": group_header(group),

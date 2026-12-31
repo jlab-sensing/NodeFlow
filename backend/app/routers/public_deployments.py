@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from uuid import UUID
 
@@ -136,11 +137,10 @@ async def deployment_catalog(
     session: Session = Depends(get_session),
 ):
     group = require_group(session, group_uuid)
+    cells = enabled_members(session, group)
 
-    catalogs = [
-        public_catalog(await dirtviz.safe_catalog(cell))
-        for cell in enabled_members(session, group)
-    ]
+    raw_catalogs = await asyncio.gather(*(dirtviz.safe_catalog(cell) for cell in cells))
+    catalogs = [public_catalog(value) for value in raw_catalogs]
 
     return {
         "group": group_header(group),

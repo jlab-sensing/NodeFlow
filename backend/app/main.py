@@ -3,7 +3,7 @@ import os
 from contextlib import asynccontextmanager, suppress
 
 import socketio
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.auth.routes import router as auth_router
@@ -25,6 +25,13 @@ from app.routers.tag import router as tag_router
 from app.routers.test_solenoid import router as test_solenoid_router
 from app.routers.users import router as user_router
 from app.services.activation_engine import run_activation_loop
+from app.services.dirtviz_metrics import (
+    is_metrics_enabled,
+    log_request_metrics,
+    reset_request_metrics,
+    start_request_metrics,
+)
+from app.services.ents_client import close_ents_clients
 from app.services.sensor_reading_collector import run_sensor_reading_collection_loop
 
 
@@ -41,6 +48,7 @@ async def lifespan(app: FastAPI):
         for task in (activation_task, reading_collection_task):
             with suppress(asyncio.CancelledError):
                 await task
+        await close_ents_clients()
 
 
 fastapi_app = FastAPI(title="NodeFlow API", lifespan=lifespan)  # fastapi application
@@ -61,6 +69,24 @@ fastapi_app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@fastapi_app.middleware("http")
+async def dirtviz_metrics_middleware(request: Request, call_next):
+    if not is_metrics_enabled():
+        return await call_next(request)
+
+    tracker, token = start_request_metrics(route=request.url.path)
+    try:
+        return await call_next(request)
+    finally:
+        route = request.scope.get("route")
+        route_path = getattr(route, "path", None)
+        if isinstance(route_path, str):
+            tracker.route = route_path
+        log_request_metrics(tracker)
+        reset_request_metrics(token)
+
 
 fastapi_app.include_router(solenoid_router)
 fastapi_app.include_router(sensor_router)

@@ -67,6 +67,7 @@ def set_enabled(
     session.add(row)
     session.commit()
     session.refresh(row)
+    dirtviz.invalidate_cell_cache(row.source_instance, row.cell_id)
 
     return dirtviz.public_cell(row)
 

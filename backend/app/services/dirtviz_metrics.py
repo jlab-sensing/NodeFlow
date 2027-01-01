@@ -21,11 +21,17 @@ class DirtvizRequestMetrics:
     upstream_calls: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
+    coalesced_waits: int = 0
     cells: set[int] = field(default_factory=set)
     calls: list[dict[str, Any]] = field(default_factory=list)
 
     def has_activity(self) -> bool:
-        return bool(self.upstream_calls or self.cache_hits or self.cache_misses)
+        return bool(
+            self.upstream_calls
+            or self.cache_hits
+            or self.cache_misses
+            or self.coalesced_waits
+        )
 
     def total_ms(self) -> float:
         return (time.perf_counter() - self.started_at) * 1000
@@ -52,6 +58,9 @@ class DirtvizRequestMetrics:
 
     def record_cache_miss(self) -> None:
         self.cache_misses += 1
+
+    def record_coalesced_wait(self) -> None:
+        self.coalesced_waits += 1
 
     def record_cell(self, cell_id: int) -> None:
         self.cells.add(cell_id)
@@ -109,6 +118,13 @@ def record_cache_miss() -> None:
     tracker.record_cache_miss()
 
 
+def record_coalesced_wait() -> None:
+    tracker = _current_metrics.get()
+    if tracker is None:
+        return
+    tracker.record_coalesced_wait()
+
+
 def record_cell(cell_id: int) -> None:
     tracker = _current_metrics.get()
     if tracker is None:
@@ -121,12 +137,13 @@ def log_request_metrics(tracker: DirtvizRequestMetrics) -> None:
         return
     logger.info(
         "dirtviz_metrics request_id=%s route=%s cells=%s "
-        "upstream_calls=%d cache_hits=%d cache_misses=%d total_ms=%.2f",
+        "upstream_calls=%d cache_hits=%d cache_misses=%d coalesced_waits=%d total_ms=%.2f",
         tracker.request_id,
         tracker.route,
         sorted(tracker.cells),
         tracker.upstream_calls,
         tracker.cache_hits,
         tracker.cache_misses,
+        tracker.coalesced_waits,
         tracker.total_ms(),
     )

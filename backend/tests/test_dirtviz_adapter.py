@@ -159,7 +159,8 @@ def test_directory_coalesces_concurrent_misses(monkeypatch):
     assert calls == 1
     assert all(result == [{"id": 1, "name": "Shared"}] for result in results)
     assert tracker.cache_misses == 1
-    assert tracker.cache_hits == 9
+    assert tracker.cache_hits == 0
+    assert tracker.coalesced_waits == 9
 
 
 def test_directory_keeps_shared_fetch_alive_when_waiter_cancelled(monkeypatch):
@@ -440,11 +441,25 @@ def test_history_skips_absent_legacy_and_empty_sensors(monkeypatch):
     }
     assert result["teros"] == {
         "status": "ready",
-        "data": {"timestamp": [], "vwc": [], "temp": [], "ec": [], "raw_vwc": []},
+        "data": {
+            "timestamp": [],
+            "vwc": [],
+            "temp": [],
+            "ec": [],
+            "raw_vwc": [],
+            "vwc_unit": "%",
+            "raw_vwc_unit": "raw",
+        },
     }
     assert result["sensors"]["10"] == {
         "status": "ready",
-        "data": {"timestamp": [], "data": []},
+        "data": {
+            "timestamp": [],
+            "data": [],
+            "measurement": "CO2",
+            "unit": "",
+            "type": "float",
+        },
     }
     assert result["sensors"]["11"]["status"] == "ready"
     assert result["sensors"]["11"]["data"]["data"] == [412.5]
@@ -600,6 +615,7 @@ def test_dirtviz_metrics_disabled_by_default_and_isolated_when_enabled(
     assert "upstream_calls=1" in message
     assert "cache_hits=0" in message
     assert "cache_misses=1" in message
+    assert "coalesced_waits=0" in message
     assert "secret-value" not in message
 
     async def worker(route, cell_id, hits):

@@ -20,6 +20,7 @@ from app.services.dirtviz_metrics import (
     record_cache_hit,
     record_cache_miss,
     record_cell,
+    record_coalesced_wait,
 )
 from app.services.ents_client import (
     ents_get,
@@ -121,7 +122,7 @@ class _SingleflightTTLCache:
                 and not existing_loop.is_closed()
                 and not existing_task.done()
             ):
-                record_cache_hit()
+                record_coalesced_wait()
                 return copy.deepcopy(await asyncio.shield(existing_task))
 
         record_cache_miss()
@@ -856,12 +857,16 @@ def history_params(
     }
 
 
-def empty_ready_result(fields: list[str]) -> dict[str, Any]:
+def empty_ready_result(
+    fields: list[str],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "status": "ready",
         "data": {
             "timestamp": [],
             **{field: [] for field in fields},
+            **(extra or {}),
         },
     }
 
@@ -900,9 +905,15 @@ async def history(row, start, end, resample):
                 "error": error_text(exc),
             }
 
-    async def fetch_or_empty(should_fetch, path, fields, query):
+    async def fetch_or_empty(
+        should_fetch,
+        path,
+        fields,
+        query,
+        extra: dict[str, Any] | None = None,
+    ):
         if not should_fetch:
-            return empty_ready_result(fields)
+            return empty_ready_result(fields, extra=extra)
         return await fetch(path, fields, query)
 
     async def generic(channel):
@@ -914,7 +925,14 @@ async def history(row, start, end, resample):
             }
 
         if channel.get("has_data") is False:
-            return empty_ready_result(["data"])
+            return empty_ready_result(
+                ["data"],
+                extra={
+                    "measurement": channel.get("measurement") or "",
+                    "unit": channel.get("unit") or "",
+                    "type": channel.get("data_type") or "",
+                },
+            )
 
         query = {
             **params,
@@ -951,6 +969,7 @@ async def history(row, start, end, resample):
             f"/api/teros/{row.cell_id}",
             ["vwc", "temp", "ec", "raw_vwc"],
             params,
+            extra={"vwc_unit": "%", "raw_vwc_unit": "raw"},
         ),
         *(generic(channel) for channel in sensors),
     )
